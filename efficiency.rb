@@ -92,19 +92,52 @@ progress 'Querying Confluence docs'
 cql = render_template(CONFIG.dig('confluence', 'docs_cql'),
                       'start' => START_DATE, 'end' => END_DATE)
 pages = confluence_search(cql)
-docs_failed = pages.nil?
-if docs_failed
-  pages = []
-  warn "[warn] Confluence search failed — docs stream counted as 0. Most likely the " \
-       'ATLASSIAN_CONFLUENCE_TOKEN lacks content/search scope (a token that can read ' \
-       'spaces but not pages returns 401 "scope does not match"). Regenerate it with ' \
-       'read:page:confluence + search:confluence.'
+docs_failed = false
+v2_mode = false
+if pages.nil?
+  # No search scope: fall back to the v2 pages API (read:page:confluence only).
+  v2 = confluence_pages_v2(START_DATE, END_DATE, deep: !DOCS_FAST)
+  if v2.nil?
+    docs_failed = true
+    pages = []
+    warn '[warn] Confluence search AND v2 pages both failed — docs stream counted as 0. ' \
+         'Check ATLASSIAN_CONFLUENCE_TOKEN has read:page:confluence.'
+  else
+    v2_mode = true
+    pages = v2
+    warn '[info] Confluence search not permitted; using v2 pages API. Docs count is a FLOOR ' \
+         '(pages you edited in spaces you never authored/last-edited in are not found — see confluence.extra_spaces).'
+  end
 end
 progress "  #{pages.size} page(s) matched"
 pages.each do |result|
+  if v2_mode
+    id = result[:id]
+    title = result[:title]
+    url = result[:url]
+    my_id = result[:my_id]
+    weeks_touched = []
+    unless DOCS_FAST
+      (result[:versions] || confluence_versions_v2(id)).each do |v|
+        next unless v[:author_id] == my_id && v[:at] && window.cover?(v[:at].to_date)
+        weeks_touched << week_key(v[:at])
+      end
+    end
+    if weeks_touched.empty?
+      last = (parse_bb_time(result[:last_modified]) rescue nil)
+      weeks_touched << week_key(last) if last && window.cover?(last.to_date)
+    end
+    weeks_touched.uniq.each do |wk|
+      bump(tally, me, wk, :docs)
+      evidence[:docs] << { person: me, week: wk, label: title, url: url }
+    end
+    next
+  end
   content = result['content'] || {}
   id = content['id']
   title = content['title'] || result['title']
+  ex = CONFIG.dig('confluence', 'exclude_title_regex').to_s
+  next if !ex.empty? && title.to_s =~ Regexp.new(ex)
   url = "#{CONFLUENCE_BASE}#{result['url']}" if result['url']
   weeks_touched = []
   if id && !DOCS_FAST

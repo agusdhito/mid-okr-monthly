@@ -78,6 +78,12 @@ confluence:
   # Docs stream for the efficiency KR. Per-week attribution comes from each
   # page's version history, not from this query — CQL can only filter on a
   # page's LATEST edit.
+  # Pages whose title matches are NOT technical documentation (auto-generated
+  # release notes etc.) and are excluded from the docs count (efficiency.rb).
+  exclude_title_regex: '^\[Deployment\]'
+  # Extra space KEYS/ids to search for pages you edited but did not create
+  # (v2 fallback only). Spaces you authored/last-edited in are added automatically.
+  extra_spaces: []
   docs_cql: 'type = page AND contributor = currentUser() AND lastmodified >= "{start}" AND lastmodified <= "{end}"'
   cql: 'type = page AND contributor = currentUser() AND lastmodified >= "{start}" AND lastmodified <= "{end}"'
 
