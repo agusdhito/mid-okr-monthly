@@ -279,6 +279,97 @@ def confluence_search(cql, limit = 100)
   results
 end
 
+# Fallback for tokens WITHOUT search:confluence: walks the v2 pages list
+# (needs only read:page:confluence), newest-modified first, until a page's
+# latest edit predates start_date. v2 has no "contributor" filter, so:
+#   1. pages you created or last edited are taken directly;
+#   2. candidate spaces = spaces of those pages + confluence.extra_spaces;
+#   3. other people's pages in candidate spaces get a version-history lookup
+#      (threaded) and are kept if YOU authored a version inside the window.
+# Titles matching confluence.exclude_title_regex are dropped BEFORE step 3.
+# Remaining gap: a page you edited, in a space where you never authored or
+# last-edited anything and that is not in extra_spaces. Add such spaces to
+# confluence.extra_spaces. Returns [{id:, title:, url:, last_modified:,
+# my_id:, versions:}] (versions only when looked up), or nil if unreachable.
+def confluence_pages_v2(start_date, end_date, max_pages: 200, deep: true)
+  me = http_get("#{CONFLUENCE_BASE}/rest/api/user/current", nil, true)
+  return nil if me.nil? || me['accountId'].to_s.empty?
+  my_id = me['accountId']
+  excl = CONFIG.dig('confluence', 'exclude_title_regex').to_s
+  excl_re = excl.empty? ? nil : Regexp.new(excl)
+  all = []
+  cursor = nil
+  max_pages.times do
+    params = { limit: 250, sort: '-modified-date' }
+    params[:cursor] = cursor if cursor
+    page = http_get("#{CONFLUENCE_BASE}/api/v2/pages", params, true)
+    return (all.empty? ? nil : finish_v2(all, my_id, start_date, end_date, deep)) if page.nil?
+    batch = page['results'] || []
+    done = false
+    batch.each do |pg|
+      v = pg['version'] || {}
+      edited = (parse_bb_time(v['createdAt']) rescue nil)
+      if edited && edited.to_date < start_date
+        done = true
+        next
+      end
+      next if excl_re && pg['title'].to_s =~ excl_re
+      all << pg
+    end
+    cursor = page.dig('_links', 'next').to_s[/[?&]cursor=([^&]+)/, 1]
+    break if done || batch.empty? || cursor.nil?
+  end
+  finish_v2(all, my_id, start_date, end_date, deep)
+end
+
+def finish_v2(all, my_id, start_date, end_date, deep)
+  mine, others = all.partition { |pg| pg['authorId'] == my_id || pg.dig('version', 'authorId') == my_id }
+  results = mine.map { |pg| v2_row(pg, my_id, nil) }
+  if deep
+    spaces = mine.map { |pg| pg['spaceId'].to_s }.reject(&:empty?).uniq
+    extra = Array(CONFIG.dig('confluence', 'extra_spaces')).map(&:to_s)
+    unless extra.empty?
+      keys = http_get("#{CONFLUENCE_BASE}/api/v2/spaces", { keys: extra.join(','), limit: 250 }, true)
+      spaces |= ((keys && keys['results']) || []).map { |sp| sp['id'].to_s }
+      spaces |= extra.grep(/\A\d+\z/)
+    end
+    cand = others.select { |pg| spaces.include?(pg['spaceId'].to_s) }
+    progress "  checking version history of #{cand.size} other-author page(s) in #{spaces.size} space(s)"
+    queue = Queue.new
+    cand.each { |pg| queue << pg }
+    found = []
+    lock = Mutex.new
+    window = (start_date..end_date)
+    workers = Array.new(8) do
+      Thread.new do
+        loop do
+          pg = (queue.pop(true) rescue nil)
+          break if pg.nil?
+          vers = confluence_versions_v2(pg['id'])
+          next unless vers.any? { |v| v[:author_id] == my_id && v[:at] && window.cover?(v[:at].to_date) }
+          lock.synchronize { found << v2_row(pg, my_id, vers) }
+        end
+      end
+    end
+    workers.each(&:join)
+    results.concat(found)
+  end
+  results
+end
+
+def v2_row(pg, my_id, versions)
+  webui = pg.dig('_links', 'webui')
+  { id: pg['id'], title: pg['title'], my_id: my_id, versions: versions,
+    url: webui ? "#{CONFLUENCE_SITE}#{webui}" : nil,
+    last_modified: pg.dig('version', 'createdAt') }
+end
+
+# Version history of one page via v2: [{author_id:, at: Time}]
+def confluence_versions_v2(page_id)
+  r = http_get("#{CONFLUENCE_BASE}/api/v2/pages/#{page_id}/versions", { limit: 250 }, true)
+  ((r && r['results']) || []).map { |v| { author_id: v['authorId'], at: (parse_bb_time(v['createdAt']) rescue nil) } }
+end
+
 def render_template(template, vars)
   vars.reduce(template.to_s) { |acc, (k, v)| acc.gsub("{#{k}}", v.to_s) }
 end
