@@ -20,7 +20,7 @@ Confirm the resolved period back to the user in your first message.
 
 L1, L2 and L3 have different targets and different scoring rules (L1 and L2 stop the
 review clock at approve/reject; L3 also counts a comment). Pass `--level=L1|L2|L3`;
-L1 is the default. L2 (efficiency target 3, review ≤ 2 days, MLTC ≤ 4 days) was read
+The default comes from `default_level` in `okr-config.yml` (L1 if unset); use the level the user names, otherwise omit the flag. L2 (efficiency target 3, review ≤ 2 days, MLTC ≤ 4 days) was read
 from its own template and is now in `~/scripts/okr-monthly/okr-config.yml`. Any level
 still absent from the config makes the scripts abort rather than borrow another
 level's numbers. Ask the user which level they are on.
@@ -77,8 +77,8 @@ is `okr_mltc.rb`.
 ```bash
 S=~/scripts/okr-monthly
 ruby $S/copilot.rb     <start> <end>                > <scratchpad>/okr-copilot.md      # L1 row 10
-ruby $S/review_time.rb <start> <end> --level=L1     > <scratchpad>/okr-review-time.md  # L1 row 11
-ruby $S/efficiency.rb  <start> <end> --level=L1     > <scratchpad>/okr-efficiency.md   # L1 row 12
+ruby $S/review_time.rb <start> <end> --level=<level> > <scratchpad>/okr-review-time.md  # row 11
+ruby $S/efficiency.rb  <start> <end> --level=<level> > <scratchpad>/okr-efficiency.md   # row 12
 ruby $S/okr_mltc.rb    <start> <end>                > <scratchpad>/okr-mltc.md         # L1 row 18
 ruby $S/evidence.rb    <start> <end>                > <scratchpad>/okr-evidence.md
 ```

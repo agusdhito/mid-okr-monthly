@@ -7,7 +7,10 @@
 # Per-level OKR targets. The templates differ in both weightage and wording, so
 # nothing here is shared or inferred between levels — each block comes straight
 # from its own [L#][TEMPLATE] OKR sheet, never copied from another level.
-# Your level: L3 (efficiency target 3.5)
+# Level used when --level= is not passed (falls back to L1 if unset).
+# Your level: L2 (efficiency target 3)
+default_level: L2
+
 levels:
   L3:
     review_time_target_days: 1.5   # row 11 clock target

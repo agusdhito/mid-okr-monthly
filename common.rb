@@ -220,7 +220,7 @@ end
 
 # Level config (weights + targets differ per L1/L2/L3 in the OKR template).
 def level_config(argv)
-  level = (flag_value(argv, 'level') || 'L1').upcase
+  level = (flag_value(argv, 'level') || CONFIG['default_level'] || 'L1').upcase
   cfg = CONFIG.dig('levels', level)
   unless cfg
     have = (CONFIG['levels'] || {}).keys.join(', ')
