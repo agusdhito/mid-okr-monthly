@@ -98,7 +98,13 @@ def person_profile
   ctx_file = ENV['OKR_USER_CONTEXT'].to_s
   if !ctx_file.empty? && File.exist?(ctx_file)
     ctx = JSON.parse(File.read(ctx_file))
-    return (@person_profile ||= { id: ctx['jira_account_id'], name: ctx['name'] }) if ctx['name'].to_s.casecmp?(PERSON_ARG)
+    if ctx['name'].to_s.casecmp?(PERSON_ARG)
+      # name = Atlassian (Jira/Confluence) display name; bb_name = name Bitbucket shows on PRs.
+      # Older context files have neither key: both fall back to the B2 name (previous behaviour).
+      return (@person_profile ||= { id: ctx['jira_account_id'],
+                                    name: (ctx['jira_display_name'] || ctx['name']).to_s,
+                                    bb_name: (ctx['bitbucket_display_name'] || ctx['jira_display_name'] || ctx['name']).to_s })
+    end
   end
   @person_profile ||= begin
     res = http_get("#{JIRA_BASE}/rest/api/3/user/search", { query: PERSON_ARG, maxResults: 50 }, true)
@@ -111,12 +117,18 @@ def person_profile
       end
       exit 4
     end
-    exact = res.select { |u| u['active'] != false && u['displayName'].to_s.strip.casecmp?(PERSON_ARG) }
+    active = res.select { |u| u['active'] != false && u['accountType'].to_s != 'app' }
+    exact = active.select { |u| u['displayName'].to_s.strip.casecmp?(PERSON_ARG) }
+    # Fallback: same letters ignoring case/spaces/punctuation ("first.last" == "First Last"). Still needs exactly 1.
+    if exact.empty?
+      exact = active.select { |u| name_key(u['displayName']) == name_key(PERSON_ARG) }
+      warn 'person lookup: no exact match; matched the B2 name ignoring case/punctuation' if exact.size == 1
+    end
     if exact.size != 1
       warn "person lookup: #{exact.size} exact active match(es) for the B2 name (need exactly 1)"
       exit 3
     end
-    { id: exact.first['accountId'], name: exact.first['displayName'] }
+    { id: exact.first['accountId'], name: exact.first['displayName'] }   # Bitbucket shares the Atlassian profile name
   end
 end
 
@@ -276,12 +288,24 @@ end
 # Jira and Bitbucket display names are the same Atlassian account; prefer Jira
 # (it's what issue assignees are matched against) and fall back to Bitbucket
 # when the token is Bitbucket-scoped.
+# Letters only, lower-case: the key two spellings of one person's name share.
+def name_key(s)
+  s.to_s.downcase.gsub(/[^[:alpha:]]/, '')
+end
+
+# Name as Bitbucket shows it (PR author / reviewer matching).
 def my_display_name
-  return person_profile[:name] if person_profile
+  return (person_profile[:bb_name] || person_profile[:name]) if person_profile
   @display_name ||= begin
     jira = http_get("#{JIRA_BASE}/rest/api/3/myself", nil, true)
     jira ? jira['displayName'] : http_get('https://api.bitbucket.org/2.0/user')['display_name']
   end
+end
+
+# Name as Jira / Confluence show it (Confluence version authors).
+def my_atlassian_name
+  return person_profile[:name] if person_profile
+  my_display_name
 end
 
 # Args: "YYYY-MM" | "YYYY-MM-DD YYYY-MM-DD" | none (previous calendar month).

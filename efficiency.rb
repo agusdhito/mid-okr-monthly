@@ -143,7 +143,7 @@ pages.each do |result|
   if id && !DOCS_FAST
     versions = http_get("#{CONFLUENCE_BASE}/rest/api/content/#{id}/version", { limit: 100 }, true)
     (versions && versions['results'] || []).each do |v|
-      next unless v.dig('by', 'displayName') == me
+      next unless v.dig('by', 'displayName') == my_atlassian_name
       when_at = parse_bb_time(v['when'])
       next if when_at.nil? || !window.cover?(when_at.to_date)
       weeks_touched << week_key(when_at)

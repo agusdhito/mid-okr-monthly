@@ -35,6 +35,7 @@ mltc_dump = opt('mltc-dump')              # STEP 2 output (per quarter, all auth
 run_dir = opt('run-dir')                  # shared cache dir for parallel engineer agents
 USER_CONTEXT_FILE = user_context_file
 MLTC_DUMP = mltc_dump
+SKIP = (opt('skip') || '').split(',').map { |k| k.strip.to_sym }  # e.g. --skip=mltc: collector not run, its cells left untouched
 VERBOSE = ARGV.include?('--verbose')
 LOG_FILE = opt('log')
 LOG_TAG = [opt('only').to_s[0, 8]].reject(&:empty?).join
@@ -151,7 +152,7 @@ def collect(person, level, period, cache, with_coverage)
     evidence: ['evidence.rb', *period],
     extra: ['jira_extra.rb', *period],
     ai: ['ai_usage.rb', *period]
-  }
+  }.reject { |k, _| SKIP.include?(k) }
   res = {}
   threads = jobs.map { |k, a| Thread.new { res[k] = run_json(a[0], person, cache, *a[1..]) } }
   # Coverage is measured only for repos the person merged PRs in during the period
@@ -211,9 +212,8 @@ def cap1(x)
 end
 
 # Returns 0..1, or nil when the KR has no numeric target (left blank).
-def month_score(kind, v)
+def month_score(kind, v, s = SCORING)
   v = v.to_s
-  s = SCORING
   case kind
   when :copilot    then (n = num(v)) && cap1(n / s['copilot_pct'])
   when :review     then (n = num(v)) && (n <= s['review_days'] ? 1.0 : cap1(s['review_days'] / n))
@@ -229,6 +229,23 @@ def month_score(kind, v)
   when :ai_sdlc    then (n = v[/\((\d+(\.\d+)?)%\)/, 1]&.to_f) && cap1(n / s['ai_sdlc_pct'])
   when :ai_rca     then v =~ /no rca/i ? 1.0 : ((m = v.match(%r{(\d+)/(\d+)})) && m[2].to_i.positive? ? cap1(m[1].to_f / m[2].to_i) : nil)
   end
+end
+
+# Targets differ per level (L1/L2/L3 templates), so read them from THIS sheet's KR text (col C) and
+# Initiatives text (col E); fall back to the `scoring:` defaults when the text has no number.
+def sheet_targets(kr_text, init_text)
+  t = SCORING.dup
+  both = "#{kr_text}\n#{init_text}"
+  g = ->(re, txt = both) { txt[re, 1]&.to_f }
+  { 'copilot_pct' => [/(\d+(?:\.\d+)?)\s*%/, init_text], 'review_days' => [/<=?\s*(\d+(?:\.\d+)?)\s*days/i, kr_text],
+    'efficiency_week' => [/>=?\s*(\d+(?:\.\d+)?)/, kr_text], 'coverage_pct' => [/(\d+(?:\.\d+)?)\s*%/, init_text],
+    'mltc_days' => [/<=?\s*(\d+(?:\.\d+)?)\s*days/i, init_text], 'staging_z_max' => [/Z:\s*\d+\s*-\s*(\d+)/, init_text],
+    'prodbugs_max' => [/(\d+)\s*bugs/i, init_text], 'techdebt_min' => [/Register\s+(\d+)/i, init_text],
+    'ai_sdlc_pct' => [/(?:≥|>=)\s*(\d+(?:\.\d+)?)\s*%/, init_text] }.each do |key, (re, txt)|
+    v = g.(re, txt)
+    t[key] = v if v && v.positive?
+  end
+  t
 end
 
 LINK_NOTE = 'evidence links appended'
@@ -452,10 +469,13 @@ begin
     # ---- column K: average of the monthly scores (only when the run covers Month-1..3) ----
     hdr = rows[hdr_i]
     ach_col = hdr.index { |c| c.to_s =~ /\A% Achievement/i }
+    kr_col_k = hdr.index { |c| c.to_s =~ /\AKey Results/i } || 2
     if ach_col && months.map { |m| m[1] }.sort == [1, 2, 3]
       tab = sh['sheet'] || 'ALL'
       raw.each do |kind, per_month|
-        scores = per_month.values.map { |v| month_score(kind, v) }.compact
+        r0 = kr_row[kind]
+        tg = sheet_targets(rows[r0][kr_col_k].to_s, rows[r0][4].to_s)
+        scores = per_month.values.map { |v| month_score(kind, v, tg) }.compact
         next if scores.empty?
         avg = (scores.sum / scores.size * 100).round(1)
         r = kr_row[kind]
