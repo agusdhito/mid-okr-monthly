@@ -8,6 +8,8 @@
 # Flags: --repos=talenta-lms-be,talenta-core   subset (matched against both groups)
 #        --all                                 CSV rows for every author, not just you
 require_relative 'common'
+require 'json'
+require 'fileutils'
 
 start_date, end_date = parse_range(ARGV)
 mltc_cfg = CONFIG.dig('bitbucket', 'mltc')
@@ -24,6 +26,20 @@ me = my_display_name
 
 def bb(path, params = nil)
   http_get("https://api.bitbucket.org/2.0/repositories/#{BB_WORKSPACE}/#{path}", params)
+end
+
+# Commit -> PR lookups can 404 for a deploy commit that no longer resolves
+# (force-pushed or deleted branch). One such commit must not abort the whole
+# run: skip it, warn, and count it so the report can say so.
+SKIPPED_LOOKUPS = []
+def bb_soft(path, params = nil)
+  res = http_get("https://api.bitbucket.org/2.0/repositories/#{BB_WORKSPACE}/#{path}", params, true)
+  if res.nil?
+    SKIPPED_LOOKUPS << path
+    warn "[warn] skipped unresolvable lookup: #{path}"
+    return {}
+  end
+  res
 end
 
 def iso_utc(raw)
@@ -79,7 +95,7 @@ def collect_service_rows(repo, pattern, start_date, end_date, rows)
   progress "#{repo}: #{pipelines.size} production deploy(s) in range"
   pipelines.each do |pipeline|
     commit_id = pipeline.dig('target', 'commit', 'hash') or next
-    prs = bb("#{repo}/commit/#{commit_id}/pullrequests")['values'] || []
+    prs = bb_soft("#{repo}/commit/#{commit_id}/pullrequests")['values'] || []
     prs.each do |pr|
       details = bb("#{repo}/pullrequests/#{pr['id']}")
       author = details.dig('author', 'display_name') || ''
@@ -99,7 +115,7 @@ def collect_monolith_rows(repo, pattern, start_date, end_date, rows)
   progress "#{repo}: #{pipelines.size} production deploy(s) in range"
   pipelines.each do |pipeline|
     commit_id = pipeline.dig('target', 'commit', 'hash') or next
-    tag_prs = (bb("#{repo}/commit/#{commit_id}/pullrequests")['values'] || [])
+    tag_prs = (bb_soft("#{repo}/commit/#{commit_id}/pullrequests")['values'] || [])
               .select { |pr| pr['title'] =~ /^v[0-9]+\.[0-9]+\.[0-9]+/ }
     tag_prs.each do |tag_pr|
       url = "https://api.bitbucket.org/2.0/repositories/#{BB_WORKSPACE}/#{repo}/pullrequests/#{tag_pr['id']}/commits"
@@ -110,7 +126,7 @@ def collect_monolith_rows(repo, pattern, start_date, end_date, rows)
           next unless commit['message'] =~ /Merged in/
           next unless commit['message'] =~ /TD-[0-9]+|TBB-[0-9]+/
           author = commit.dig('author', 'user', 'display_name') or next
-          candidate_prs = bb("#{repo}/commit/#{commit['hash']}/pullrequests")['values'] || []
+          candidate_prs = bb_soft("#{repo}/commit/#{commit['hash']}/pullrequests")['values'] || []
           candidate_prs.each do |pr_item|
             details = bb("#{repo}/pullrequests/#{pr_item['id']}")
             break unless details.dig('author', 'display_name') == author
@@ -130,14 +146,83 @@ def collect_monolith_rows(repo, pattern, start_date, end_date, rows)
   end
 end
 
+# --- Dump / reuse (STEP 2) ---------------------------------------------------
+# --dump=FILE : scan the range for EVERY author once, save the rows, exit. Run it
+#               once per quarter; nothing else walks the deploy history again.
+# --from=FILE : no scanning at all - read a dump, keep rows deployed inside this
+#               range, and (as always) filter to the user_context author.
+dump_file = flag_value(ARGV, 'dump')
+from_file = flag_value(ARGV, 'from')
 rows = []
-service_repos.each { |r| collect_service_rows(r, service_pattern, start_date, end_date, rows) }
-monolith_repos.each { |r| collect_monolith_rows(r, monolith_pattern, start_date, end_date, rows) }
+failed_repos = []
+if from_file
+  dumped = JSON.parse(File.read(from_file), symbolize_names: true)
+  dumped[:rows].each do |r|
+    d = (Date.parse(r[:deployment_time].to_s) rescue nil)
+    rows << r if d && d >= start_date && d <= end_date
+  end
+  progress "MLTC: #{rows.size} row(s) read from #{File.basename(from_file)} (no scan)"
+else
+  # With --dump, each finished repo is checkpointed to <dump>.parts/<repo>.json, so a
+  # crash or Ctrl-C never costs the repos already scanned: a rerun resumes after them.
+  parts = dump_file ? "#{dump_file}.parts" : nil
+  FileUtils.mkdir_p(parts) if parts
+  scan = lambda do |repo, kind|
+    part = parts && File.join(parts, "#{repo}.json")
+    if part && File.exist?(part)
+      got = JSON.parse(File.read(part), symbolize_names: true)
+      progress "#{repo}: #{got.size} row(s) from checkpoint (skipped scan)"
+      rows.concat(got)
+      next
+    end
+    mine = []
+    begin
+      if kind == :svc then collect_service_rows(repo, service_pattern, start_date, end_date, mine)
+      else collect_monolith_rows(repo, monolith_pattern, start_date, end_date, mine)
+      end
+    rescue SystemExit => e
+      # http_get aborts after its retries. In dump mode one bad repo must not end the run:
+      # note it, keep the finished repos, and let a rerun resume just this one.
+      raise unless parts
+      failed_repos << repo
+      progress "#{repo}: FAILED after retries (#{e.class}) - continuing; rerun to resume this repo"
+      next
+    end
+    File.write(part, JSON.generate(mine)) if part
+    rows.concat(mine)
+  end
+  service_repos.each { |r| scan.call(r, :svc) }
+  monolith_repos.each { |r| scan.call(r, :mono) }
+end
+if dump_file
+  unless failed_repos.empty?
+    progress "MLTC dump INCOMPLETE - #{failed_repos.size} repo(s) failed: #{failed_repos.join(', ')}. " \
+             'Finished repos are checkpointed; rerun the same command to resume.'
+    exit 2
+  end
+  File.write(dump_file, JSON.pretty_generate(period: [start_date.to_s, end_date.to_s], rows: rows,
+                                             skipped_lookups: SKIPPED_LOOKUPS.size))
+  progress "MLTC dump: #{rows.size} row(s) -> #{dump_file}"
+  exit
+end
 
 # A PR shipped in several deploys counts once, at its earliest deploy (min lead time).
 deduped = rows.group_by { |r| [r[:pr_link], r[:author]] }.map do |_, group|
   numeric = group.select { |g| g[:hours].is_a?(Numeric) }
   numeric.min_by { |g| g[:hours] } || group.first
+end
+
+if flag?(ARGV, 'json')
+  mine_j = deduped.select { |r| r[:author] == me }
+  hours_j = mine_j.map { |r| r[:hours] }.select { |h| h.is_a?(Numeric) }
+  med_j = median(hours_j)
+  puts JSON.pretty_generate(
+    period: [start_date.to_s, end_date.to_s], person: me, count: mine_j.size,
+    skipped_lookups: SKIPPED_LOOKUPS.size,
+    median_hours: med_j, median_days: med_j && (med_j / 24.0).round(2),
+    prs: mine_j.map { |r| { repo: r[:repo], url: r[:pr_link], hours: r[:hours] } }
+  )
+  exit
 end
 
 puts "## MLTC — #{start_date} to #{end_date}"
@@ -164,3 +249,8 @@ csv_rows.sort_by { |r| r[:deployment_time].to_s }.each do |r|
         r[:pr_link], r[:author], r[:first_commit_date], r[:hours]].join(',')
 end
 puts '```'
+unless SKIPPED_LOOKUPS.empty?
+  puts
+  puts "_Note: #{SKIPPED_LOOKUPS.size} deploy commit lookup(s) returned 404 and were skipped " \
+       '(commit no longer resolvable); MLTC is computed from the remaining deploys._'
+end

@@ -1,6 +1,8 @@
 # Shared helpers for okr-monthly collectors.
 # Auth comes from ATLASSIAN_EMAIL / ATLASSIAN_API_TOKEN env vars — never hardcode tokens.
 require 'net/http'
+require 'socket'
+require 'openssl'
 require 'json'
 require 'uri'
 require 'date'
@@ -22,6 +24,20 @@ unless CONFIG_PATH
         'Set OKR_CONFIG=/path/to/okr-config.yml to point at it explicitly.'
 end
 CONFIG = YAML.load_file(CONFIG_PATH)
+
+# scope_repos: when non-empty, EVERY repo list (copilot, review/efficiency, MLTC, coverage)
+# is limited to these repos. Add more repos here later; remove the key for the full list.
+# An explicit --repos=a,b on a script still wins.
+SCOPE_REPOS = Array(CONFIG['scope_repos']).map(&:to_s)
+unless SCOPE_REPOS.empty?
+  bb_cfg = (CONFIG['bitbucket'] ||= {})
+  bb_cfg['copilot_repos'] = SCOPE_REPOS
+  if (m = bb_cfg['mltc'])
+    m['service_repos'] = Array(m['service_repos']) & SCOPE_REPOS
+    m['monolith_repos'] = Array(m['monolith_repos']) & SCOPE_REPOS
+  end
+  (CONFIG['coverage'] ||= {})['repos'] = SCOPE_REPOS
+end
 
 EMAIL = ENV['ATLASSIAN_EMAIL'].to_s
 if EMAIL.empty?
@@ -68,19 +84,134 @@ CONFLUENCE_SITE = "#{JIRA_SITE}/wiki"
 CONFLUENCE_BASE = CLOUD_ID.empty? ? CONFLUENCE_SITE : "https://api.atlassian.com/ex/confluence/#{CLOUD_ID}"
 BB_WORKSPACE = CONFIG.dig('bitbucket', 'workspace')
 
+# --- Per-person mode ----------------------------------------------------------
+# OKR_PERSON="Display Name" (or --as="Display Name") makes every collector act
+# for that person instead of the token owner: `currentUser()` in JQL/CQL is
+# replaced by their accountId and my_display_name returns their display name.
+# Resolution needs the Jira user-search scope. Not found / ambiguous exits 3 so
+# okr_fill.rb can skip that sheet instead of guessing.
+PERSON_ARG = (ARGV.find { |a| a.start_with?('--as=') }&.split('=', 2)&.last || ENV['OKR_PERSON']).to_s.strip
+
+def person_profile
+  return nil if PERSON_ARG.empty?
+  # STEP 1 output: user_context.rb resolved this person already - reuse it.
+  ctx_file = ENV['OKR_USER_CONTEXT'].to_s
+  if !ctx_file.empty? && File.exist?(ctx_file)
+    ctx = JSON.parse(File.read(ctx_file))
+    return (@person_profile ||= { id: ctx['jira_account_id'], name: ctx['name'] }) if ctx['name'].to_s.casecmp?(PERSON_ARG)
+  end
+  @person_profile ||= begin
+    res = http_get("#{JIRA_BASE}/rest/api/3/user/search", { query: PERSON_ARG, maxResults: 50 }, true)
+    if res.nil?
+      if http_get("#{JIRA_BASE}/rest/api/3/myself", nil, true).nil?
+        warn 'person lookup failed: Jira token REJECTED (expired/revoked) - create a new one at ' \
+             'https://id.atlassian.com/manage-profile/security/api-tokens and re-export ATLASSIAN_JIRA_TOKEN'
+      else
+        warn 'person lookup failed: Jira token works but lacks user-search / read:jira-user scope'
+      end
+      exit 4
+    end
+    exact = res.select { |u| u['active'] != false && u['displayName'].to_s.strip.casecmp?(PERSON_ARG) }
+    if exact.size != 1
+      warn "person lookup: #{exact.size} exact active match(es) for the B2 name (need exactly 1)"
+      exit 3
+    end
+    { id: exact.first['accountId'], name: exact.first['displayName'] }
+  end
+end
+
+# Replaces currentUser() with the target person's accountId (no-op without a person).
+def subst_me(query)
+  prof = person_profile
+  prof ? query.to_s.gsub('currentUser()', %("#{prof[:id]}")) : query.to_s
+end
+
+# Optional on-disk cache for GETs (Bitbucket, Jira, Confluence) (OKR_HTTP_CACHE=<dir>). okr_fill.rb
+# points every collector run at one per-run dir so a team-wide PR scan is paid
+# once, not once per person. The dir holds internal PR data: it is deleted at
+# the end of the run.
+def http_cache_path(uri)
+  dir = ENV['OKR_HTTP_CACHE'].to_s
+  return nil if dir.empty?
+  require 'digest'
+  File.join(dir, Digest::SHA1.hexdigest(uri.to_s) + '.json')
+end
+
+IPV4_CACHE = {}
+IPV4_LOCK = Mutex.new
+def ipv4_for(host)
+  IPV4_LOCK.synchronize do
+    return IPV4_CACHE[host] if IPV4_CACHE.key?(host)
+    IPV4_CACHE[host] = begin
+      Addrinfo.getaddrinfo(host, nil, Socket::AF_INET, :STREAM).first&.ip_address
+    rescue StandardError
+      nil
+    end
+  end
+end
+
+# --- Transport ----------------------------------------------------------------
+# curl is the primary transport: Ruby 2.6's Net::HTTP hangs on connect in this
+# environment (IPv6-first, no fallback; verified 2026-12-10 - raw TCP/TLS fine, Net::HTTP
+# times out, curl answers in <1s). Credentials go to curl on STDIN (-K -), never on the
+# command line, so they do not show in `ps`. Net::HTTP stays as the fallback.
+require 'open3'
+NetResp = Struct.new(:code, :body)
+class NetFail < StandardError; end
+CURL_BIN = ['/usr/bin/curl', '/opt/homebrew/bin/curl', '/usr/local/bin/curl'].find { |c| File.executable?(c) }
+
+def curl_quote(str)
+  %("#{str.to_s.gsub('\\', '\\\\\\').gsub('"', '\\"')}")
+end
+
+def net_fetch(uri, token, accept = 'application/json')
+  if CURL_BIN && ENV['OKR_TRANSPORT'] != 'ruby'
+    cfg = "user = #{curl_quote("#{EMAIL}:#{token}")}\nheader = \"Accept: #{accept}\"\nurl = #{curl_quote(uri.to_s)}\n"
+    # Non-JSON fetches (pipeline step logs) answer with a 307 to a signed download URL: follow it.
+    # curl does not forward the credentials to a different host (no --location-trusted).
+    follow = accept == 'application/json' ? [] : ['-L']
+    out, err, st = Open3.capture3(CURL_BIN, '-sS', *follow, '--connect-timeout', '20', '--max-time', '90',
+                                  '-K', '-', '-w', "\n%{http_code}", stdin_data: cfg)
+    raise NetFail, "curl exit #{st.exitstatus}: #{err.to_s.lines.first.to_s.strip[0, 80]}" unless st.success?
+    body, _, code = out.rpartition("\n")
+    raise NetFail, 'curl returned no HTTP status' if code.to_i.zero?
+    return NetResp.new(code.to_i, body)
+  end
+  req = Net::HTTP::Get.new(uri)
+  req.basic_auth(EMAIL, token)
+  req['Accept'] = accept
+  http = Net::HTTP.new(uri.hostname, uri.port)
+  http.use_ssl = true
+  http.read_timeout = 60
+  http.open_timeout = 20
+  r = http.start { |h| h.request(req) }
+  NetResp.new(r.code.to_i, r.body)
+end
+
 # soft = true returns nil on a 4xx instead of aborting (for optional queries like
 # configurable JQL that may not match the Jira instance). `soft` is positional on
 # purpose — a keyword arg would swallow trailing params hashes in Ruby 3.
 def http_get(url, params = nil, soft = false)
   uri = URI(url)
   uri.query = URI.encode_www_form(params) if params && !params.empty?
+  cache_file = http_cache_path(uri)
+  return JSON.parse(File.read(cache_file)) if cache_file && File.exist?(cache_file)
   attempts = 0
   loop do
     attempts += 1
-    req = Net::HTTP::Get.new(uri)
-    req.basic_auth(EMAIL, token_for(uri))
-    req['Accept'] = 'application/json'
-    res = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true, read_timeout: 60) { |h| h.request(req) }
+    begin
+      res = net_fetch(uri, token_for(uri))
+    rescue NetFail, Errno::ECONNRESET, Errno::ETIMEDOUT, Errno::EPIPE, Errno::ECONNREFUSED, SocketError,
+           Net::OpenTimeout, Net::ReadTimeout, OpenSSL::SSL::SSLError, EOFError => e
+      # A transient network error must not kill a multi-minute run: back off and retry.
+      warn "[net] #{e.class} on #{uri.host}#{uri.path[0, 60]} - retry #{attempts}/6" if ENV['OKR_NET_LOG'] != '0'
+      if attempts >= 6
+        return nil if soft
+        abort "Network error (#{e.class}) kept failing for #{uri}"
+      end
+      sleep(5 * attempts)   # 5,10,15,20,25s: rides out a short stall
+      next
+    end
     code = res.code.to_i
     if code == 429 || code >= 500
       if attempts >= 4
@@ -90,7 +221,7 @@ def http_get(url, params = nil, soft = false)
       sleep(2 * attempts)
       next
     end
-    unless res.is_a?(Net::HTTPSuccess)
+    unless (200..299).cover?(code)
       return nil if soft
       hint = if [401, 403].include?(code)
                var = SERVICE_TOKENS[service_for(uri)][0]
@@ -100,6 +231,11 @@ def http_get(url, params = nil, soft = false)
                ''
              end
       abort "HTTP #{code} for #{uri}\n#{res.body.to_s[0, 300]}#{hint}"
+    end
+    if cache_file && File.directory?(File.dirname(cache_file))
+      tmp = "#{cache_file}.#{Process.pid}.#{Thread.current.object_id}.tmp"   # atomic: parallel agents share this dir
+      File.write(tmp, res.body)
+      File.rename(tmp, cache_file)
     end
     return JSON.parse(res.body)
   end
@@ -122,7 +258,7 @@ def jira_search(jql, fields, soft = false)
   issues = []
   token = nil
   loop do
-    params = { jql: jql, fields: fields.join(','), maxResults: 100 }
+    params = { jql: subst_me(jql), fields: fields.join(','), maxResults: 100 }
     params[:nextPageToken] = token if token
     page = http_get("#{JIRA_BASE}/rest/api/3/search/jql", params, soft)
     return nil if page.nil?
@@ -141,6 +277,7 @@ end
 # (it's what issue assignees are matched against) and fall back to Bitbucket
 # when the token is Bitbucket-scoped.
 def my_display_name
+  return person_profile[:name] if person_profile
   @display_name ||= begin
     jira = http_get("#{JIRA_BASE}/rest/api/3/myself", nil, true)
     jira ? jira['displayName'] : http_get('https://api.bitbucket.org/2.0/user')['display_name']
@@ -267,7 +404,7 @@ def confluence_search(cql, limit = 100)
   start = 0
   loop do
     page = http_get("#{CONFLUENCE_BASE}/rest/api/search",
-                    { cql: cql, limit: limit, start: start }, true)
+                    { cql: subst_me(cql), limit: limit, start: start }, true)
     # nil on the first page means the call failed (bad CQL or, more often, a
     # Confluence token without content/search scope) — that is NOT "no docs".
     return (results.empty? ? nil : results) if page.nil?
@@ -292,7 +429,7 @@ end
 # confluence.extra_spaces. Returns [{id:, title:, url:, last_modified:,
 # my_id:, versions:}] (versions only when looked up), or nil if unreachable.
 def confluence_pages_v2(start_date, end_date, max_pages: 200, deep: true)
-  me = http_get("#{CONFLUENCE_BASE}/rest/api/user/current", nil, true)
+  me = person_profile ? { 'accountId' => person_profile[:id] } : http_get("#{CONFLUENCE_BASE}/rest/api/user/current", nil, true)
   return nil if me.nil? || me['accountId'].to_s.empty?
   my_id = me['accountId']
   excl = CONFIG.dig('confluence', 'exclude_title_regex').to_s

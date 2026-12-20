@@ -234,6 +234,7 @@ if flag?(ARGV, 'json')
     scope: ALL ? 'all' : me, divider_mode: PRORATE ? 'prorate' : 'fixed_5',
     review_events: STOP_KINDS,
     oncall_board: ONCALL_BOARD, oncall_filter: ONCALL_FILTER,
+    streams_failed: { docs: docs_failed, oncall: oncall_failed },
     average_score: averages, weekly: scored, evidence: evidence
   )
   exit

@@ -36,6 +36,18 @@ end
 counted = prs.reject { |p| p[:revert] }
 reverts = prs.count { |p| p[:revert] }
 
+if flag?(ARGV, 'json')
+  mine_j = counted.select { |p| p[:author] == me }
+  puts JSON.pretty_generate(
+    period: [start_date.to_s, end_date.to_s], person: me, repos: repos,
+    total: mine_j.size, full: mine_j.count { |p| p[:kind] == :full },
+    partial: mine_j.count { |p| p[:kind] == :partial },
+    pct: mine_j.empty? ? nil : ((mine_j.count { |p| p[:kind] != :none }.to_f / mine_j.size) * 100).round(1),
+    prs: mine_j.map { |p| { repo: p[:repo], id: p[:id], kind: p[:kind], url: p[:url] } }
+  )
+  exit
+end
+
 puts "## Copilot PR usage — #{start_date} to #{end_date}"
 puts
 puts "_Repos scanned: #{repos.join(', ')}. Merged PRs only; #{reverts} revert PR(s) excluded from ratios._"

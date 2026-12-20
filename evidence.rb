@@ -12,9 +12,16 @@ def fill(template, start_date, end_date)
   template.gsub('{start}', start_date.to_s).gsub('{end}', end_date.to_s)
 end
 
+JSON_MODE = flag?(ARGV, 'json')
+JSON_OUT = {}
+
 def print_jira_section(title, jql, note = nil)
   progress "Jira: #{title}"
   issues = jira_search(jql, %w[summary status issuetype], true)
+  if JSON_MODE
+    JSON_OUT[title] = issues.nil? ? nil : issues.map { |i| { key: i['key'], summary: i.dig('fields', 'summary'), url: "#{JIRA_SITE}/browse/#{i['key']}" } }
+    return
+  end
   puts "### #{title}"
   puts
   puts "_JQL: `#{jql}`_"
@@ -32,18 +39,24 @@ def print_jira_section(title, jql, note = nil)
   puts
 end
 
-puts "## OKR evidence — #{start_date} to #{end_date} (#{me})"
-puts
+unless JSON_MODE
+  puts "## OKR evidence — #{start_date} to #{end_date} (#{me})"
+  puts
+end
 
 jql_cfg = CONFIG.dig('jira', 'jql')
 print_jira_section('PIC initiatives (Epics done)', fill(jql_cfg['pic_epics'], start_date, end_date))
 print_jira_section('Tech debt items', fill(jql_cfg['tech_debt'], start_date, end_date))
 print_jira_section('Production bugs (TBB)', fill(jql_cfg['production_bugs'], start_date, end_date))
+if JSON_MODE
+  puts JSON.pretty_generate(period: [start_date.to_s, end_date.to_s], person: me, jira: JSON_OUT)
+  exit
+end
 
 progress 'Confluence: pages you contributed to'
 puts '### Technical documentation (Confluence pages you created/edited)'
 puts
-cql = fill(CONFIG.dig('confluence', 'cql'), start_date, end_date)
+cql = subst_me(fill(CONFIG.dig('confluence', 'cql'), start_date, end_date))
 puts "_CQL: `#{cql}`_"
 puts
 results = []

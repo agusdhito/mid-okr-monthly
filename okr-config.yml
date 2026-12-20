@@ -90,6 +90,31 @@ confluence:
   docs_cql: 'type = page AND contributor = currentUser() AND lastmodified >= "{start}" AND lastmodified <= "{end}"'
   cql: 'type = page AND contributor = currentUser() AND lastmodified >= "{start}" AND lastmodified <= "{end}"'
 
+# Code-coverage KR: `ruby coverage.rb` runs each repo's unit tests locally.
+# search_roots: where checkouts live (first existing <root>/<repo> wins).
+# repos: defaults to bitbucket.copilot_repos. commands: per-repo override of the
+# auto-detected command (`make test` if the Makefile has a test target, else
+# `pnpm test:unit --coverage`).
+coverage:
+  search_roots:
+    - ~/mekari
+    - ~/go/src/bitbucket.org/mid-kelola-indonesia
+  timeout_secs: 900
+  # false: an FE repo without node_modules is reported, not installed. true: run
+  # `<pm> install --frozen-lockfile` first (changes the checkout, needs network).
+  install_deps: false
+  commands: {}
+  # Repos left out of the KR entirely (not run, not reported, not counted).
+  exclude:
+    - talenta-core
+  # repo: reason. Skipped repos are reported, never silently dropped.
+  skip: {}
+
+# Limits EVERY script to these repos (copilot, review time, efficiency, MLTC, coverage).
+# Start small, add repos here later; delete the key to use the full lists below.
+scope_repos:
+  - talenta-mfe-disbursement
+
 bitbucket:
   workspace: mid-kelola-indonesia
   # Repos scanned for Copilot PR-title markers and for both PR streams.
@@ -134,3 +159,16 @@ bitbucket:
     monolith_repos:
       - talenta-core
     monolith_pipeline_pattern: '(canaryDeployFullRolloutProduction)|(syncProduction)|(canaryDeployProductionApplyImageOnly)'
+
+# % Achievement (column K) = average of the monthly scores (each capped 0..100%) vs these targets.
+# Defaults mirror the L2 template Initiatives text; PagerDuty/story points/carry-over/CFR/PR-feedback/PIC stay blank.
+scoring:
+  copilot_pct: 50
+  review_days: 2
+  efficiency_week: 2.25
+  coverage_pct: 90
+  mltc_days: 5
+  staging_z_max: 4      # ASSUMPTION: Y must be 0 and Z <= this; otherwise the month scores 0
+  prodbugs_max: 4
+  techdebt_min: 2
+  ai_sdlc_pct: 70

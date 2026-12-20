@@ -1,11 +1,69 @@
 ---
 name: okr-monthly
-description: Generate a paste-ready OKR evidence pack for Talenta engineers — Copilot PR %, PR review time, weekly efficiency score, MLTC (DORA lead time), and Jira/Confluence evidence links per the "How to OKR" runbook. Use when the user asks to fill/update their OKR, collect OKR metrics or evidence, or runs /okr-monthly.
+description: Generate a paste-ready OKR evidence pack for Talenta engineers — Copilot PR %, PR review time, weekly efficiency score, MLTC (DORA lead time), and Jira/Confluence evidence links per the "How to OKR" runbook. Use when the user asks to fill/update their OKR, collect OKR metrics or evidence, or runs /okr-monthly. `/okr-monthly <YYYY-MM | Qn-YYYY> <drive-folder>` fills every employee's OKR sheet in that Drive folder.
 ---
 
 # okr-monthly
 
 Collects the measurable Key Results from the [How to OKR runbook](https://jurnal.atlassian.net/wiki/spaces/TALDOC/pages/51129057466/How+to+OKR) and assembles a paste-ready evidence pack the engineer copies into their OKR worksheet (the purple **Current Value** and **Hyperlink** cells).
+
+## Folder mode — `/okr-monthly <2026-11 | Q3-2026> <drive-folder-url-or-id>`
+
+Fills every engineer's OKR sheet in the Drive folder given as the **second argument** (a
+`drive.google.com/drive/folders/<id>` URL or bare id; top level AND subfolders; never stored in
+config - ask if missing). The AI runs everything; engineers only review the finished sheet.
+INTERNAL: these are other people's performance numbers - keep names out
+of chat (use file id + level). Run the steps **strictly in this order**; do not start a step
+before the previous one has finished.
+
+Period: `Q3-2026` = Month-1 July, Month-2 August, Month-3 September (calendar quarters: Q1 Jan-Mar,
+Q2 Apr-Jun, Q3 Jul-Sep, Q4 Oct-Dec). `2026-11` = that one month in its Month-N column. A month that
+has not finished is skipped unless `--include-partial`. The sheet's "Period" cell is ignored.
+`RUN=/tmp/okr-run/<label>-<HHMM>` holds everything below; delete `$RUN/ctx` and `$RUN/cache` at the end.
+
+**STEP 0 - Discover and read.** List the folder recursively (Drive `search_files`, follow
+`nextPageToken` and every subfolder; keep `application/vnd.google-apps.spreadsheet`). For each sheet
+`get_values` `ALL!A1:N60` (tab name from `get_spreadsheet`) into `$RUN/sheets/<file_id>.json` =
+`{"id","title","sheet","values"}`. B1 must be the `Your Name` header and **B2 is the engineer's name**;
+the `[L#]` tag in the title is the level.
+
+**STEP 1 - user_context (per sheet, sequential, fast).** For each sheet:
+`ruby user_context.rb "<B2 name>" --out=$RUN/ctx/<file_id>.json --verbose`. It resolves the Jira
+account id once; every later script reads that file (`OKR_USER_CONTEXT`) and never looks the person up
+again. Exit 3 (no single exact active Jira match) or 4 (token) = that sheet is skipped and reported.
+
+**STEP 2 - MLTC dump (once for the whole quarter, all authors).**
+`ruby okr_mltc.rb <quarter-start> <quarter-end> --dump=$RUN/mltc.json` (slow, run in the background,
+wait for it). Nothing else walks the deploy history: each engineer's MLTC is a filter of this file
+by author and month, so the AI never re-fetches it.
+
+**STEP 3 - one agent per engineer (parallel).** Spawn one `Agent` per sheet in a single message.
+Each agent runs only its own sheet:
+`ruby okr_fill.rb <period> --sheets-dir=$RUN/sheets --only=<file_id> --user-context=$RUN/ctx/<file_id>.json
+--mltc-dump=$RUN/mltc.json --run-dir=$RUN --verbose --log=$RUN/logs/<file_id8>.log --out=$RUN/plan-<file_id>.json`
+and returns the table + counts, **never writes to Google, never edits code**. `--run-dir` shares the HTTP
+cache and the coverage cache (one test run per repo, locked) between agents.
+
+**STEP 4 - WRITE THE SHEET (every run, no approval step).** The sheet is updated on every run:
+merge the per-engineer plans, then for each sheet write with `update_values` every cell whose status is
+`new` or `overwrite` (a different old number is replaced; `--keep-existing` turns that off), and the
+hyperlink cells (the plan already holds the final text per cell, all months accumulated; write only
+the final entry per cell). `same` needs no write. **Never written, always reported:** `held` cells (a
+zero that cannot be told apart from untracked, partial coverage, an efficiency FLOOR) and KRs with no
+number. The plan also holds `<kr>_achievement` cells for column K (% Achievement = average of the three monthly scores vs the targets in `okr-config.yml` `scoring:`; only when the run covers Month-1..3; K of the Final Score row is a sheet formula, never written). Write them like any other `new`/`overwrite` cell. Then create (or clear and refill) the tab `evidence_tab.title` (`update_spreadsheet` addSheet,
+then `update_values` with `header` + `rows`): full, uncapped evidence per KR and month. A month still
+in progress is written but marked `[YYYY-MM partial->date]` in the cell and `PARTIAL MONTH` in the
+evidence tab. Finish by READING THE CELLS BACK (`get_values`) and report written / unchanged / held /
+skipped per file id; if a read-back differs from what was written, say so. Show the table of what was
+written, after writing, so each engineer can review the final result.
+
+**Watching progress:** `tail -f $RUN/logs/*.log` (each line is `[time][file8] what is happening`).
+
+Only PagerDuty (2 KRs) has no Jira/Confluence/Bitbucket source. Story points and carry-over need the
+Jira Agile scope, CFR, AI usage and PR-feedback quality are not automated yet: they are listed as
+manual or skipped, never guessed.
+Single-person mode (the steps below) still works for the token owner; `OKR_PERSON=` runs any
+collector for someone else.
 
 ## Step 1 — Resolve the period
 
