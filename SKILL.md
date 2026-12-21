@@ -58,9 +58,10 @@ cache and the coverage cache (one test run per repo, locked) between agents.
 
 **STEP 4 - WRITE THE SHEET (every run, no approval step).** The sheet is updated on every run:
 merge the per-engineer plans, then for each sheet write with `update_values` every cell whose status is
-`new` or `overwrite` (a different old number is replaced; `--keep-existing` turns that off), and the
+`new` or `overwrite`, and the
 hyperlink cells (the plan already holds the final text per cell, all months accumulated; write only
-the final entry per cell). `same` needs no write. **Never written, always reported:** `held` cells (a
+the final entry per cell). `same` needs no write. **Never written, always reported:** `kept` cells (a person typed, changed or cleared the value: the
+cell does not hold the script's own last write from the ledger, see below), `held` cells (a
 zero that cannot be told apart from untracked, an efficiency FLOOR) and KRs with no
 number. **Code coverage (row 15) is a team table**: every service of the sheet's team, read from the CI
 pipeline logs (`ci_coverage.rb`) for each month; services whose CI prints no coverage are excluded
@@ -69,7 +70,17 @@ coverage)` plus one `| service | % |` line each; every engineer of a team gets t
 then `update_values` with `header` + `rows`): full, uncapped evidence per KR and month. A month still
 in progress is written but marked `[YYYY-MM partial->date]` in the cell and `PARTIAL MONTH` in the
 evidence tab. Finish by READING THE CELLS BACK (`get_values`) and report written / unchanged / held /
-skipped per file id; if a read-back differs from what was written, say so. Show the table of what was
+skipped per file id; if a read-back differs from what was written, say so. Then record what was written:
+`ruby ledger.rb commit $RUN/plan-<file_id>.json` (only after the read-back matched).
+
+**Person edits are never changed.** `~/.okr-monthly/ledger/<file_id>.json` holds the value the script last
+wrote to each cell. `okr_fill.rb` plans a write only for a cell that is empty and was never written by the
+script, or that still holds that exact value; a cell a person typed into, changed or cleared is `kept` and
+is not written, with no flag to override it. The Hyperlink column is appended to only when it is empty,
+holds the script's own text, or holds the template placeholder (`idp.mekari.io`, the PagerDuty dashboard
+link, ...). Never write a `kept` cell by hand either; report it. To hand a cell back to the script, the lead
+clears it in the sheet AND runs `ruby ledger.rb forget <file_id> <cell>` (or `adopt` to mark the current
+value as script data). Show the table of what was
 written, after writing, so each engineer can review the final result.
 
 **Watching progress:** `tail -f $RUN/logs/*.log` (each line is `[time][file8] what is happening`).

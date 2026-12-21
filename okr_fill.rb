@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+require 'yaml'
 # INTERNAL — builds a cell-update plan for every OKR sheet of a folder.
 #
 # The skill (Claude) dumps each sheet's values with the Google Sheets connector
@@ -180,6 +181,53 @@ def same_value?(a, b)
   (na.to_f - nb.to_f).abs < 0.005
 end
 
+# ---- write ledger: never change what a person edited ----
+# ~/.okr-monthly/ledger/<file_id>.json = { "ALL!H10" => "<value the script last wrote>" }, filled by
+# `ruby ledger.rb commit <plan.json>` after STEP 4 writes and reads back. A cell may be changed only
+# when it still holds the script's own last write, or is empty and was never written by the script.
+# A value a person typed, changed or cleared is never touched (status 'kept'); there is no override flag.
+LEDGER_DIR = File.expand_path(ARGV.find { |a| a.start_with?('--ledger-dir=') }&.split('=', 2)&.last ||
+                              ENV['OKR_LEDGER_DIR'] || '~/.okr-monthly/ledger')
+# Template placeholder text in the Hyperlink column that the script may append under (not a person's edit).
+TEMPLATE_LINK_DEFAULTS = (((YAML.load_file(File.join(__dir__, 'okr-config.yml'))['template_link_defaults'] rescue nil) || []) +
+                          ['idp.mekari.io', 'Postman documenter updated', 'NEW - DORA Metric Talenta Integration',
+                           'Integration & Officeless OKR 25Q3',
+                           'https://mekari.pagerduty.com/analytics/overview-dashboard/BK7tz9BNtXBwD_l_knviSw',
+                           "https://jurnal.atlassian.net/jira/dashboards/11440?maximized=44037 - Can\u2019t find link"]).uniq
+KEPT_NOTE = "edited by a person (differs from the script's last write, or never written by the script) - not changed"
+
+def norm_txt(s)
+  s.to_s.delete("\r").lines.map(&:rstrip).join("\n").strip
+end
+
+def load_ledger(file_id)
+  p = File.join(LEDGER_DIR, "#{file_id}.json")
+  File.exist?(p) ? (JSON.parse(File.read(p)) rescue {}) : {}
+end
+
+def script_owned?(ledger, cell, existing)
+  prev = ledger[cell]
+  !prev.nil? && (same_value?(existing, prev) || norm_txt(existing) == norm_txt(prev))
+end
+
+# Status for a value / % Achievement cell.
+def cell_status(ledger, cell, existing, new_v, overwrite)
+  if existing.to_s.strip.empty?
+    ledger.key?(cell) ? 'kept' : 'new'            # a person cleared what the script wrote -> keep it empty
+  elsif same_value?(existing, new_v) || norm_txt(existing) == norm_txt(new_v) then 'same'
+  elsif !script_owned?(ledger, cell, existing) then 'kept'
+  elsif overwrite then 'overwrite'
+  else 'conflict'
+  end
+end
+
+# May the script write the Hyperlink cell at all? (empty, its own last write, or only template text)
+def link_writable?(ledger, cell, orig)
+  o = norm_txt(orig)
+  return !ledger.key?(cell) if o.empty?
+  script_owned?(ledger, cell, orig) || TEMPLATE_LINK_DEFAULTS.any? { |t| norm_txt(t) == o }
+end
+
 def fmt(num)
   (num.to_f % 1).zero? ? num.to_i.to_s : num.to_s
 end
@@ -230,7 +278,6 @@ end
 
 # ---- % Achievement (column K): per-month score 0..1 vs the target, averaged over Month-1..3 ----
 # Thresholds come from the Initiatives text of the standard template; override under `scoring:` in okr-config.yml.
-require 'yaml'
 SCORING = {
   'copilot_pct' => 50.0, 'review_days' => 2.0, 'efficiency_week' => 2.25, 'coverage_pct' => 90.0,
   'mltc_days' => 5.0, 'staging_z_max' => 4, 'prodbugs_max' => 4, 'techdebt_min' => 2, 'ai_sdlc_pct' => 70.0
@@ -337,6 +384,7 @@ begin
       skipped << { file_id: id, reason: 'header row with "Month-1 Value" not found' }
       next
     end
+    ledger = load_ledger(id)
     # All months of the quarter are collected in parallel; the shared cache dedupes overlapping calls.
     futures = {}
     months.each { |m, _i, per, _p| futures[m] = Thread.new { collect(person, level, per, cache, m == coverage_month) } }
@@ -492,10 +540,8 @@ begin
         end
         existing = row[val_col].to_s.strip
         new_v = values[kind]
-        status = if existing.empty? then 'new'
-                 elsif same_value?(existing, new_v) then 'same'
-                 elsif overwrite then 'overwrite'
-                 else 'conflict' end
+        vcell = "#{tab}!#{col_letter(val_col)}#{i + 1}"
+        status = cell_status(ledger, vcell, existing, new_v, overwrite)
         raw[kind][month] = new_v unless hold[kind] && !allow_floor
         kr_row[kind] = i
         note = nil
@@ -503,22 +549,30 @@ begin
           note = hold[kind]
           status = 'held' unless allow_floor || status == 'same'
         end
+        note = KEPT_NOTE if status == 'kept'
         note = [note, soft[kind], ("PARTIAL MONTH: data through #{Date.today}" if partial)].compact.join(' | ')
         note = nil if note.empty?
-        plan << { file_id: id, month: month, level: level, kr: kind, cell: "#{tab}!#{col_letter(val_col)}#{i + 1}",
+        plan << { file_id: id, month: month, level: level, kr: kind, cell: vcell,
                   value: new_v, existing: existing, status: status, note: note }
         items = ev[kind] && !ev[kind].empty? ? ev[kind] : ['(no item)']
-        shown = status == 'held' ? 'held (not written)' : (status == 'conflict' ? 'kept existing' : 'filled')
+        shown = status == 'held' ? 'held (not written)' : (%w[conflict kept].include?(status) ? 'kept existing' : 'filled')
           items.each { |it| evidence_rows << [month, KR_LABELS[kind], new_v, shown, note.to_s, it] }
         vlog "  #{kind} -> #{col_letter(val_col)}#{i + 1} = #{new_v.to_s[0, 40]} [#{status}]"
         next unless link_col && ev[kind] && !ev[kind].empty?
         orig = row[link_col].to_s
+        lcell = "#{tab}!#{col_letter(link_col)}#{i + 1}"
+        unless link_writable?(ledger, lcell, orig)
+          unless plan.any? { |pp| pp[:file_id] == id && pp[:cell] == lcell }
+            plan << { file_id: id, month: month, level: level, kr: kind, cell: lcell, value: orig, existing: orig,
+                      status: 'kept', note: KEPT_NOTE }
+          end
+          next
+        end
         cur = link_text[i] || orig
         base = cur.sub(/\n?\[#{month}[^\]]*\][^\n]*/, '')   # drop only THIS month's earlier line
         mark = partial ? "[#{month} partial->#{Date.today}]" : "[#{month}]"
         nl = "#{base}\n#{mark} #{(cell_ev[kind] || links(ev[kind], 8)).join(' ')}".lstrip
         link_text[i] = nl      # next month builds on this text, so no month overwrites another
-        lcell = "#{tab}!#{col_letter(link_col)}#{i + 1}"
         plan.reject! { |pp| pp[:file_id] == id && pp[:cell] == lcell }   # keep only the final text per cell
         plan << { file_id: id, month: month, level: level, kr: kind, cell: lcell,
                   value: nl, existing: orig, status: nl == orig ? 'same' : 'new', note: LINK_NOTE }
@@ -539,8 +593,9 @@ begin
         r = kr_row[kind]
         existing = rows[r][ach_col].to_s.strip
         val = "#{fmt(avg)}%"
-        status = existing.empty? ? 'new' : (same_value?(existing, val) ? 'same' : (overwrite ? 'overwrite' : 'conflict'))
-        note = "average of #{scores.size}/3 monthly scores vs target (see scoring in okr-config.yml)"
+        kcell = "#{tab}!#{col_letter(ach_col)}#{r + 1}"
+        status = cell_status(ledger, kcell, existing, val, overwrite)
+        note = status == 'kept' ? KEPT_NOTE : "average of #{scores.size}/3 monthly scores vs target (see scoring in okr-config.yml)"
         plan << { file_id: id, month: label, level: level, kr: :"#{kind}_achievement", cell: "#{tab}!#{col_letter(ach_col)}#{r + 1}",
                   value: val, existing: existing, status: status, note: note }
         vlog "  #{kind} achievement -> #{col_letter(ach_col)}#{r + 1} = #{val} [#{status}]"
@@ -570,4 +625,4 @@ plan.reject { |p| p[:note] == LINK_NOTE }.each do |p|
 end
 puts
 skipped.each { |s| puts "- skipped #{s[:file_id][0, 8]}… #{s[:month]} #{s[:kr]} — #{s[:reason]}" }
-puts "\nWrites apply only to status new/overwrite. conflict/held need your explicit OK."
+puts "\nWrites apply only to status new/overwrite. kept = edited by a person, never written; conflict/held need your explicit OK."
