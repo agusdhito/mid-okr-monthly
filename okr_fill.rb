@@ -122,6 +122,7 @@ end
 def run_json_once(script, person, cache, *argv)
   env = { 'OKR_PERSON' => person, 'OKR_HTTP_CACHE' => cache }
   env['OKR_USER_CONTEXT'] = USER_CONTEXT_FILE if USER_CONTEXT_FILE
+  env['OKR_TEAM'] = $sheet_team if $sheet_team   # per-sheet team (title tag or --team)
   vlog "start #{script} #{argv.reject { |x| x.start_with?('--level') }.first(2).join(' ')}"
   out = +''
   err = +''
@@ -148,24 +149,18 @@ def collect(person, level, period, cache, with_coverage)
     copilot: ['copilot.rb', *period],
     review: ['review_time.rb', *period, "--level=#{level}", '--include-unrequested'],
     efficiency: ['efficiency.rb', *period, "--level=#{level}"],
-    mltc: ['okr_mltc.rb', *period] + (MLTC_DUMP ? ["--from=#{MLTC_DUMP}"] : []),
+    mltc: ['okr_mltc.rb', *period] + (MLTC_DUMP ? ["--from=#{MLTC_DUMP.gsub('{team}', $sheet_team.to_s)}"] : []),
     evidence: ['evidence.rb', *period],
     extra: ['jira_extra.rb', *period],
     ai: ['ai_usage.rb', *period]
   }.reject { |k, _| SKIP.include?(k) }
   res = {}
   threads = jobs.map { |k, a| Thread.new { res[k] = run_json(a[0], person, cache, *a[1..]) } }
-  # Coverage is measured only for repos the person merged PRs in during the period
-  # (so it needs the copilot result), once per repo per run (shared cache).
-  threads << Thread.new do
-    threads.first.join
-    repos = ((res[:copilot] || [])[0] || {})['prs'].to_a.map { |p| p['repo'] }.uniq
-    res[:coverage] = if repos.empty?
-                       [{ 'repos_requested' => 0, 'results' => [] }, 0, '']
-                     else
-                       # CI logs, so ANY month works (a local test run can only describe "today")
-                       run_json('ci_coverage.rb', person, cache, *period, "--repos=#{repos.join(',')}")
-                     end
+  # Coverage is a TEAM table: every service of the sheet's team (coverage.repos, else
+  # bitbucket.copilot_repos, minus coverage.exclude), read from CI logs so any month works.
+  # Same for every engineer of the team; the shared cache makes repeat sheets cheap.
+  unless SKIP.include?(:coverage)
+    threads << Thread.new { res[:coverage] = run_json('ci_coverage.rb', person, cache, *period) }
   end
   threads.each(&:join)
   res
@@ -248,6 +243,18 @@ def sheet_targets(kr_text, init_text)
   t
 end
 
+# Team per sheet: --team=X wins; else the first team whose `title_tags` appears in the file
+# title (e.g. "[Talenta Integration]"); else `default_team`. Collectors get it as OKR_TEAM,
+# and --mltc-dump may contain {team} so each team reads its own dump.
+TEAMS_CFG = (YAML.load_file(File.join(__dir__, 'okr-config.yml')) rescue {}) || {}
+def team_for_title(title)
+  forced = opt('team')
+  return forced if forced && !forced.empty?
+  teams = TEAMS_CFG['teams'].is_a?(Hash) ? TEAMS_CFG['teams'] : {}
+  hit = teams.find { |_, t| Array((t || {})['title_tags']).any? { |tag| title.to_s.downcase.include?(tag.to_s.downcase) } }
+  (hit && hit[0]) || TEAMS_CFG['default_team']
+end
+
 LINK_NOTE = 'evidence links appended'
 cache = run_dir ? File.join(File.expand_path(run_dir), 'cache') : Dir.mktmpdir('okr-cache-')
 FileUtils.mkdir_p(cache)
@@ -262,6 +269,8 @@ begin
     id = sh['id'] || File.basename(f, '.json')
     next if only && id != only
     level = sh['title'].to_s[/\[(L\d)\]/, 1]
+    $sheet_team = team_for_title(sh['title'])
+    vlog "team #{$sheet_team || '(none)'}"
     rows = sh['values'] || []
     person = rows.dig(1, 1).to_s.strip
     unless rows.dig(0, 1).to_s =~ /\Ayour name\z/i
@@ -385,14 +394,15 @@ begin
       if (j = get.(:coverage)) && j['repos_requested'].to_i.positive?
         measured = j['results'].select { |r| r['stmts'] }
         unless measured.empty?
-          values[:coverage] = "#{(measured.sum { |r| r['stmts'] } / measured.size).round(2)}%"
+          # Only services whose CI prints coverage count; services without CI coverage are
+          # excluded (named in the note), never held and never scored as 0.
+          mean = (measured.sum { |r| r['stmts'] } / measured.size).round(1)
+          values[:coverage] = "Mean #{mean}% (#{measured.size} services with CI coverage)\n" +
+                              measured.map { |r| "| #{r['repo']} | #{r['stmts']}% |" }.join("\n")
           ev[:coverage] = measured.map { |r| "#{r['repo']}: #{r['stmts']}% statements / #{r['branch']}% branches (CI pipeline ##{r['build_number']}, #{r['date']}) #{r['url']}" }
           cell_ev[:coverage] = measured.map { |r| r['url'] }
           bad = j['results'].reject { |r| r['status'] == 'ok' }
-          unless bad.empty?
-            hold[:coverage] = "PARTIAL: #{measured.size}/#{j['results'].size} repos measured; " +
-                              bad.map { |r| "#{r['repo']} #{r['status']}" }.join(', ')
-          end
+          soft[:coverage] = "excluded (no CI coverage this month): #{bad.map { |r| r['repo'] }.join(', ')}" unless bad.empty?
         end
       end
 

@@ -25,6 +25,22 @@ unless CONFIG_PATH
 end
 CONFIG = YAML.load_file(CONFIG_PATH)
 
+# Teams: `teams:` in okr-config.yml holds per-team overrides (oncall board, repo lists, MLTC
+# pipeline patterns, JQL) deep-merged over the shared config: hashes merge, anything else
+# (arrays, strings) replaces. Team = --team=X, else OKR_TEAM, else `default_team`.
+# A team name not in `teams:` aborts rather than silently using another team's repos.
+def deep_merge_cfg(base, over)
+  return over unless base.is_a?(Hash) && over.is_a?(Hash)
+  base.merge(over) { |_, a, b| deep_merge_cfg(a, b) }
+end
+TEAM = (ARGV.find { |a| a.start_with?('--team=') }&.split('=', 2)&.last || ENV['OKR_TEAM'] ||
+        CONFIG['default_team']).to_s.strip
+unless TEAM.empty? || !CONFIG['teams'].is_a?(Hash)
+  team_key = CONFIG['teams'].keys.find { |k| k.to_s.casecmp?(TEAM) }
+  abort "Unknown team #{TEAM.inspect}; okr-config.yml teams: #{CONFIG['teams'].keys.join(', ')}" unless team_key
+  CONFIG.replace(deep_merge_cfg(CONFIG, (CONFIG['teams'][team_key] || {}).reject { |k, _| k == 'title_tags' }))
+end
+
 # scope_repos: when non-empty, EVERY repo list (copilot, review/efficiency, MLTC, coverage)
 # is limited to these repos. Add more repos here later; remove the key for the full list.
 # An explicit --repos=a,b on a script still wins.
@@ -469,7 +485,7 @@ def confluence_pages_v2(start_date, end_date, max_pages: 200, deep: true)
     done = false
     batch.each do |pg|
       v = pg['version'] || {}
-      edited = (parse_bb_time(v['createdAt']) rescue nil)
+      edited = conf_time(v['createdAt'])
       if edited && edited.to_date < start_date
         done = true
         next
@@ -525,10 +541,16 @@ def v2_row(pg, my_id, versions)
     last_modified: pg.dig('version', 'createdAt') }
 end
 
+# Confluence ISO-8601 timestamp -> Time (nil if absent). Self-contained: parse_bb_time lives in
+# bb_prs.rb, which not every collector loads (ai_usage.rb did not, so all its page dates were nil).
+def conf_time(str)
+  str.to_s.empty? ? nil : (Time.parse(str.to_s) rescue nil)
+end
+
 # Version history of one page via v2: [{author_id:, at: Time}]
 def confluence_versions_v2(page_id)
   r = http_get("#{CONFLUENCE_BASE}/api/v2/pages/#{page_id}/versions", { limit: 250 }, true)
-  ((r && r['results']) || []).map { |v| { author_id: v['authorId'], at: (parse_bb_time(v['createdAt']) rescue nil) } }
+  ((r && r['results']) || []).map { |v| { author_id: v['authorId'], at: conf_time(v['createdAt']) } }
 end
 
 def render_template(template, vars)

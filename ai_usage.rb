@@ -12,9 +12,11 @@
 #            RCA items the person authored/edited in the period: Confluence pages whose title
 #            matches ai_usage.rca_title_regex, plus Jira issues linked "Post-Incident Reviews"
 #            or labelled rca. An RCA page counts as AI-assisted when its body mentions an AI
-#            tool (ai_usage.ai_text_regex). No RCA found = "No RCA in period".
+#            tool (ai_usage.ai_text_regex). A page counts in a month only if the person
+#            authored a version of it in that month; Jira items only if created in it.
+#            No RCA found = "No RCA in period" (scored 100%).
 #
-# Usage: ruby ai_usage.rb <start> <end> [--repos=a,b] [--json]
+# Usage: ruby ai_usage.rb <start> <end> [--repos=a,b] [--rca-only] [--json]
 require_relative 'common'
 require 'json'
 
@@ -28,7 +30,8 @@ repos = flag_value(ARGV, 'repos')&.split(',') || CONFIG.dig('bitbucket', 'copilo
 
 # --- PRs ----------------------------------------------------------------------
 prs = []
-repos.each do |repo|
+RCA_ONLY = flag?(ARGV, 'rca-only')   # --rca-only: skip the PR scan (row 25 re-runs)
+(RCA_ONLY ? [] : repos).each do |repo|
   progress "ai_usage: merged PRs in #{repo}"
   q = %(state="MERGED" AND created_on>="#{start_date}T00:00:00+00:00" AND created_on<"#{end_date + 1}T00:00:00+00:00")
   bitbucket_each("https://api.bitbucket.org/2.0/repositories/#{BB_WORKSPACE}/#{repo}/pullrequests",
@@ -63,14 +66,20 @@ pages = confluence_pages_v2(start_date, end_date, deep: true)
 if pages.nil?
   conf_ok = false
 else
+  window = (start_date..end_date)
   pages.select { |pg| pg[:title].to_s =~ rca_title_re }.each do |pg|
+    # Count a page only in the month(s) the person actually created/edited it. The page
+    # list also returns pages they created long ago (or edited after end_date); without
+    # this check the same RCA pages repeat in every month and "No RCA" never applies.
+    vers = pg[:versions] || confluence_versions_v2(pg[:id])
+    next unless vers.any? { |v| v[:author_id] == pg[:my_id] && v[:at] && window.cover?(v[:at].to_date) }
     body = http_get("#{CONFLUENCE_BASE}/api/v2/pages/#{pg[:id]}", { 'body-format' => 'storage' }, true)
     text = body ? body.dig('body', 'storage', 'value').to_s : ''
     rca_items << { source: 'confluence', title: pg[:title], url: pg[:url], ai: !(text =~ ai_text_re).nil?, body_read: !body.nil? }
   end
 end
 jira_rca = jira_search(%((issueLinkType = "Post-Incident Reviews" OR labels in (rca, RCA, post-incident-review)) AND ) +
-                       %((assignee = currentUser() OR reporter = currentUser()) AND updated >= "#{start_date}" AND created <= "#{end_date + 1}"),
+                       %((assignee = currentUser() OR reporter = currentUser()) AND created >= "#{start_date}" AND created < "#{end_date + 1}"),
                        %w[summary], true)
 jira_ok = !jira_rca.nil?
 (jira_rca || []).each { |i| rca_items << { source: 'jira', title: i.dig('fields', 'summary'), url: "#{JIRA_SITE}/browse/#{i['key']}", ai: nil } }

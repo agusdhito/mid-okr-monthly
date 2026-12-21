@@ -21,7 +21,12 @@ if repo_filter
   monolith_repos &= repo_filter
 end
 service_pattern = Regexp.new(mltc_cfg['service_pipeline_pattern'], Regexp::IGNORECASE)
-monolith_pattern = Regexp.new(mltc_cfg['monolith_pipeline_pattern'])
+monolith_pattern = Regexp.new(mltc_cfg['monolith_pipeline_pattern'].to_s.empty? ? '(?!)' : mltc_cfg['monolith_pipeline_pattern'])
+# Per-repo override for repos whose production deploy is not named like the team default
+# (e.g. a frontend released by a `v*` tag pipeline). Keys are repo slugs, values regexes.
+REPO_PATTERNS = (mltc_cfg['repo_pipeline_patterns'] || {}).transform_values { |v| Regexp.new(v, Regexp::IGNORECASE) }
+# Monolith release PRs list merged commits; only those carrying a ticket key count.
+TICKET_RE = Regexp.new(mltc_cfg['monolith_ticket_regex'] || 'TD-[0-9]+|TBB-[0-9]+')
 me = my_display_name
 
 def bb(path, params = nil)
@@ -124,7 +129,7 @@ def collect_monolith_rows(repo, pattern, start_date, end_date, rows)
         page = http_get(url, params)
         (page['values'] || []).each do |commit|
           next unless commit['message'] =~ /Merged in/
-          next unless commit['message'] =~ /TD-[0-9]+|TBB-[0-9]+/
+          next unless commit['message'] =~ TICKET_RE
           author = commit.dig('author', 'user', 'display_name') or next
           candidate_prs = bb_soft("#{repo}/commit/#{commit['hash']}/pullrequests")['values'] || []
           candidate_prs.each do |pr_item|
@@ -177,7 +182,7 @@ else
     end
     mine = []
     begin
-      if kind == :svc then collect_service_rows(repo, service_pattern, start_date, end_date, mine)
+      if kind == :svc then collect_service_rows(repo, REPO_PATTERNS[repo] || service_pattern, start_date, end_date, mine)
       else collect_monolith_rows(repo, monolith_pattern, start_date, end_date, mine)
       end
     rescue SystemExit => e

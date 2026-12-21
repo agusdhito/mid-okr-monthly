@@ -172,3 +172,61 @@ scoring:
   prodbugs_max: 4
   techdebt_min: 2
   ai_sdlc_pct: 70
+
+# ---------------------------------------------------------------------------
+# Teams. Everything above is the shared default (= TD, Talenta Integration).
+# A team block overrides only what differs; hashes merge, lists/strings replace.
+# Pick a team with --team=X / OKR_TEAM=X; okr_fill.rb picks it per sheet from the
+# file title (title_tags), else default_team.
+# MLTC dumps are per team: OKR_TEAM=MC ruby okr_mltc.rb <start> <end> --dump=$RUN/mltc-MC.json,
+# then okr_fill.rb --mltc-dump=$RUN/mltc-{team}.json
+default_team: TD
+teams:
+  TD:
+    title_tags: ['Talenta Integration']
+  MC:                                   # Mekari Credit
+    title_tags: ['Mekari Credit']       # ASSUMPTION: confirm the tag used in MC sheet titles
+    jira:
+      jql:
+        # Production bugs = Jira filter 27929 "CFS Mekari Flex TBB" (project CBUG, team CFS - Mekari Flex).
+        # The filter itself hardcodes a 2026 date range, so its JQL is copied here with the period dates.
+        production_bugs: 'project = CBUG AND "team[dropdown]" = "CFS - Mekari Flex" AND assignee = currentUser() AND created >= "{start}" AND created <= "{end}"'
+      oncall:
+        project: MC
+        board_id: 2517                  # https://jurnal.atlassian.net/jira/software/projects/MC/boards/2517
+        filter_id: 13526                # "Filter for MC board" (project = MC). ASSUMPTION: board 2517's filter; the
+                                        # token has no Agile scope to read the board config - confirm on the board
+        epics: []
+    bitbucket:
+      copilot_repos:
+        - mekari_credit
+        - flex_webapp
+        - benefit_cms
+        - kyc-service-backend
+        - kyc-service-frontend
+        - baas-core
+        - baas-backyard
+        - consumer_lending
+        - cfs-backyard-frontend
+      mltc:
+        service_repos:
+          - mekari_credit
+          - flex_webapp
+          - benefit_cms
+          - kyc-service-backend
+          - kyc-service-frontend
+          - baas-core
+          - baas-backyard
+          - consumer_lending
+          - cfs-backyard-frontend
+        # Only deploy/promote pipelines: the plain 'prod' default would also count
+        # updateConfigProduction*, oidcDebugProduction and RollBack*Production runs.
+        service_pipeline_pattern: '(deploy|promote)\w*prod'
+        # These two have no production-named pipeline; they release from v* tags.
+        # ASSUMPTION: a v* tag pipeline = production release.
+        repo_pipeline_patterns:
+          kyc-service-frontend: '^v'
+          cfs-backyard-frontend: '^v'
+        monolith_repos: []
+        monolith_pipeline_pattern: ''
+        monolith_ticket_regex: 'MC-[0-9]+'

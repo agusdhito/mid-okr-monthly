@@ -32,15 +32,19 @@ the `[L#]` tag in the title is the level.
 account id once; every later script reads that file (`OKR_USER_CONTEXT`) and never looks the person up
 again. Exit 3 (no single exact active Jira match) or 4 (token) = that sheet is skipped and reported.
 
-**STEP 2 - MLTC dump (once for the whole quarter, all authors).**
-`ruby okr_mltc.rb <quarter-start> <quarter-end> --dump=$RUN/mltc.json` (slow, run in the background,
-wait for it). Nothing else walks the deploy history: each engineer's MLTC is a filter of this file
-by author and month, so the AI never re-fetches it.
+**STEP 2 - MLTC dump (once per team for the whole quarter, all authors).**
+Teams (`teams:` in `okr-config.yml`, e.g. TD = Talenta Integration, MC = Mekari Credit) have their own
+boards, repos and deploy-pipeline patterns. Each sheet's team comes from its title tag (`title_tags`),
+else `default_team`; `--team=X` forces one. For every team present in the folder:
+`OKR_TEAM=<team> ruby okr_mltc.rb <quarter-start> <quarter-end> --dump=$RUN/mltc-<team>.json` (slow, run
+in the background, wait for it), and pass `--mltc-dump=$RUN/mltc-{team}.json` to okr_fill.rb ({team} is
+filled in per sheet). Nothing else walks the deploy history: each engineer's MLTC is a filter of their
+team's file by author and month, so the AI never re-fetches it.
 
 **STEP 3 - one agent per engineer (parallel).** Spawn one `Agent` per sheet in a single message.
 Each agent runs only its own sheet:
 `ruby okr_fill.rb <period> --sheets-dir=$RUN/sheets --only=<file_id> --user-context=$RUN/ctx/<file_id>.json
---mltc-dump=$RUN/mltc.json --run-dir=$RUN --verbose --log=$RUN/logs/<file_id8>.log --out=$RUN/plan-<file_id>.json`
+--mltc-dump=$RUN/mltc-{team}.json --run-dir=$RUN --verbose --log=$RUN/logs/<file_id8>.log --out=$RUN/plan-<file_id>.json`
 and returns the table + counts, **never writes to Google, never edits code**. `--run-dir` shares the HTTP
 cache and the coverage cache (one test run per repo, locked) between agents.
 
@@ -49,8 +53,11 @@ merge the per-engineer plans, then for each sheet write with `update_values` eve
 `new` or `overwrite` (a different old number is replaced; `--keep-existing` turns that off), and the
 hyperlink cells (the plan already holds the final text per cell, all months accumulated; write only
 the final entry per cell). `same` needs no write. **Never written, always reported:** `held` cells (a
-zero that cannot be told apart from untracked, partial coverage, an efficiency FLOOR) and KRs with no
-number. The plan also holds `<kr>_achievement` cells for column K (% Achievement = average of the three monthly scores vs the targets in `okr-config.yml` `scoring:`; only when the run covers Month-1..3; K of the Final Score row is a sheet formula, never written). Write them like any other `new`/`overwrite` cell. Then create (or clear and refill) the tab `evidence_tab.title` (`update_spreadsheet` addSheet,
+zero that cannot be told apart from untracked, an efficiency FLOOR) and KRs with no
+number. **Code coverage (row 15) is a team table**: every service of the sheet's team, read from the CI
+pipeline logs (`ci_coverage.rb`) for each month; services whose CI prints no coverage are excluded
+(listed in the note), never held or scored 0. The month value is `Mean X% (N services with CI
+coverage)` plus one `| service | % |` line each; every engineer of a team gets the same table. The plan also holds `<kr>_achievement` cells for column K (% Achievement = average of the three monthly scores vs the targets in `okr-config.yml` `scoring:`; only when the run covers Month-1..3; K of the Final Score row is a sheet formula, never written). Write them like any other `new`/`overwrite` cell. Then create (or clear and refill) the tab `evidence_tab.title` (`update_spreadsheet` addSheet,
 then `update_values` with `header` + `rows`): full, uncapped evidence per KR and month. A month still
 in progress is written but marked `[YYYY-MM partial->date]` in the cell and `PARTIAL MONTH` in the
 evidence tab. Finish by READING THE CELLS BACK (`get_values`) and report written / unchanged / held /
@@ -152,10 +159,9 @@ review events count as an artifact — default approve,reject,comment) and `--do
 - `review_time.rb` and `efficiency.rb` fetch PR activity per candidate PR; scanning all
   16 repos for a quarter takes a few minutes. `--all` is much slower — it inspects every
   PR's activity, not just yours.
-- **KRs these scripts do NOT cover** (see README): code coverage, technical-documentation
-  coverage and leaked-bug counts need conventions the org has not defined yet; the two
-  PagerDuty KRs and the two AI-assisted-review KRs cannot be sourced from
-  Jira/Confluence/Bitbucket at all. Never invent a value for these — leave the ☐.
+- **KRs these scripts do NOT cover**: the two PagerDuty KRs, CFR and PR-feedback quality cannot be
+  sourced from Jira/Confluence/Bitbucket (for Q4-2026 the lead set them to 100%), and the
+  AI-assisted-review KR covers PRs only. Never invent a value for these — leave the ☐.
 - Progress goes to stderr; a non-zero exit with a clear `abort` message usually means token scope or config — relay the message, don't retry blindly.
 - `~/scripts/okr-monthly/okr-config.yml` (same folder) holds board id, repo lists, and JQL templates. If a section reports "query failed — adjust config", surface that to the user rather than editing silently.
 
