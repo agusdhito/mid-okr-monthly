@@ -35,6 +35,10 @@ mltc_dump = opt('mltc-dump')              # STEP 2 output (per quarter, all auth
 run_dir = opt('run-dir')                  # shared cache dir for parallel engineer agents
 USER_CONTEXT_FILE = user_context_file
 MLTC_DUMP = mltc_dump
+# Engineering-initiative registry: a team Google Sheet the skill reads in STEP 0 with the Sheets
+# connector and saves as {"values": [[...], ...]}; the path may contain {team}. Used for the
+# tech-debt row of teams that set `techdebt_registry` in okr-config.yml.
+TD_REGISTRY = opt('techdebt-registry')
 SKIP = (opt('skip') || '').split(',').map { |k| k.strip.to_sym }  # e.g. --skip=mltc: collector not run, its cells left untouched
 VERBOSE = ARGV.include?('--verbose')
 LOG_FILE = opt('log')
@@ -188,6 +192,40 @@ end
 
 def col_letter(i)
   i < 26 ? ('A'.ord + i).chr : 'A' + ('A'.ord + i - 26).chr
+end
+
+# ---- tech-debt registry (team Google Sheet) ----
+# Rows whose Target Quarter is the run quarter and whose PIC cell names this engineer. PIC cells hold
+# short names ("Jelly", "Jelly, Yadagiri"); a PIC token matches when all its words are words of the
+# engineer's B2 name or Jira display name. WON'T FIX items are not counted.
+def registry_rows(team)
+  return nil unless TD_REGISTRY
+  path = TD_REGISTRY.gsub('{team}', team.to_s)
+  return nil unless File.exist?(path)
+  vals = JSON.parse(File.read(path))['values'] || []
+  # Header row = the first row with a Title column and a PIC column. Two layouts are supported:
+  # a "Target Quarter" column (one tab for all quarters, e.g. Flex), or no quarter column (one tab
+  # per quarter, e.g. Integration "26Q4 Engineering Initiatives": every row belongs to that quarter).
+  norm = ->(c) { c.to_s.split("\n").first.to_s.strip.downcase }
+  hi = vals.index { |r| r.any? { |c| norm.(c).start_with?('title') } && r.any? { |c| norm.(c).start_with?('pic') } } or return nil
+  hdr = vals[hi].map { |c| norm.(c) }
+  col = ->(*names) { hdr.index { |h| names.any? { |n| h.start_with?(n) } } }
+  c = { title: col.('title'), type: col.('type'), pic: col.('pic'), quarter: col.('target quarter', 'estimation pick up'),
+        status: col.('status'), notes: col.('notes'), link: col.('jira link') }
+  return nil if c.values_at(:title, :pic).any?(&:nil?)
+  vals[(hi + 1)..].map { |r| c.transform_values { |i| i ? r[i].to_s.strip : nil } }
+                  .reject { |r| r[:title].to_s.empty? }
+                  .map { |r| r.merge(urls: "#{r[:link]} #{r[:notes]}".scan(%r{https?://\S+})) }
+end
+
+def registry_items(rows, quarter, names)
+  words = names.compact.map { |n| n.downcase.scan(/[a-z]+/) }.reject(&:empty?)
+  rows.select do |r|
+    next false if r[:quarter] && !r[:quarter].delete(' ').casecmp?(quarter)   # nil = per-quarter tab
+    next false if r[:status].to_s =~ /won.?t fix/i
+    r[:pic].to_s.split(%r{,|&|\band\b|\n|/}i).map { |t| t.downcase.scan(/[a-z]+/) }.reject(&:empty?)
+           .any? { |tok| words.any? { |w| (tok - w).empty? } }
+  end
 end
 
 # ---- % Achievement (column K): per-month score 0..1 vs the target, averaged over Month-1..3 ----
@@ -370,6 +408,16 @@ begin
 
       hold = {}
       soft = {}   # notes that are shown but do NOT block the write
+      if (reg = registry_rows($sheet_team))
+        q = "#{month[0, 4]}Q#{(month[5, 2].to_i - 1) / 3 + 1}"
+        ctx_name = USER_CONTEXT_FILE && (JSON.parse(File.read(USER_CONTEXT_FILE))['jira_display_name'] rescue nil)
+        items = registry_items(reg, q, [person, ctx_name])
+        done = items.count { |r| r[:status].to_s =~ /\Adone/i }
+        values[:techdebt] = "#{items.size} registered (#{done} done) in #{q} registry"
+        ev[:techdebt] = items.map { |r| "#{r[:title].lines.first.to_s.strip} [#{r[:type]}, #{r[:status]}] #{r[:urls].last}".strip }
+        cell_ev[:techdebt] = items.map { |r| r[:urls].last || r[:title].lines.first.to_s.strip }
+        soft[:techdebt] = "from the team engineering-initiative registry (Target Quarter #{q}, PIC = this engineer; WON'T FIX excluded)"
+      end
       hold[:efficiency] = 'FLOOR: a stream (docs/oncall) could not be read' if eff_floor
 
       if (j = get.(:extra))

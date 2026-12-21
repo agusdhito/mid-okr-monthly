@@ -27,6 +27,14 @@ has not finished is skipped unless `--include-partial`. The sheet's "Period" cel
 `{"id","title","sheet","values"}`. B1 must be the `Your Name` header and **B2 is the engineer's name**;
 the `[L#]` tag in the title is the level.
 
+**Tech-debt registry (teams that set `techdebt_registry` in `okr-config.yml`, e.g. MC).** Also in STEP 0,
+read that team sheet once with `get_values` (`spreadsheet_id` + `range` from the config; `{yy}` `{yyyy}` `{q}`
+in the range are the run quarter, e.g. Q4-2026 -> `'26Q4 Engineering Initiatives'`) and save it as
+`$RUN/techdebt-<team>.json` = `{"values": [...]}`. The tech-debt row ("Register X tech debt / engineering
+initiatives") is then filled from it, not from Jira labels: rows of the run quarter (its Target Quarter
+column, e.g. `2026Q4`, or every row of a per-quarter tab) whose PIC names the engineer, WON'T FIX excluded; value `N registered (D done) in
+2026Q4 registry`, scored N / target in the Initiatives text (e.g. Register 2), evidence = each item's Epic link.
+
 **STEP 1 - user_context (per sheet, sequential, fast).** For each sheet:
 `ruby user_context.rb "<B2 name>" --out=$RUN/ctx/<file_id>.json --verbose`. It resolves the Jira
 account id once; every later script reads that file (`OKR_USER_CONTEXT`) and never looks the person up
@@ -44,7 +52,7 @@ team's file by author and month, so the AI never re-fetches it.
 **STEP 3 - one agent per engineer (parallel).** Spawn one `Agent` per sheet in a single message.
 Each agent runs only its own sheet:
 `ruby okr_fill.rb <period> --sheets-dir=$RUN/sheets --only=<file_id> --user-context=$RUN/ctx/<file_id>.json
---mltc-dump=$RUN/mltc-{team}.json --run-dir=$RUN --verbose --log=$RUN/logs/<file_id8>.log --out=$RUN/plan-<file_id>.json`
+--mltc-dump=$RUN/mltc-{team}.json --techdebt-registry=$RUN/techdebt-{team}.json --run-dir=$RUN --verbose --log=$RUN/logs/<file_id8>.log --out=$RUN/plan-<file_id>.json`
 and returns the table + counts, **never writes to Google, never edits code**. `--run-dir` shares the HTTP
 cache and the coverage cache (one test run per repo, locked) between agents.
 

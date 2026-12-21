@@ -184,8 +184,20 @@ default_team: TD
 teams:
   TD:
     title_tags: ['Talenta Integration']
+    # Tech-debt row from the Integration registry: one tab per quarter, every row of the tab belongs
+    # to that quarter. {yy} {yyyy} {q} in range are filled from the run quarter (Q4-2026 -> 26Q4).
+    techdebt_registry:
+      spreadsheet_id: 1zEQ-e4PnpWCuIMd602N1ehbpWPZ5J0ukcPb0lk8Ysok   # Integration Engineering Initiatives & Tech Debt
+      range: "'{yy}Q{q} Engineering Initiatives'!A1:L300"
   MC:                                   # Mekari Credit
     title_tags: ['Mekari Credit']       # ASSUMPTION: confirm the tag used in MC sheet titles
+    # Tech-debt row ("Register X tech debt / engineering initiatives") comes from this team
+    # registry instead of Jira labels. The skill reads it in STEP 0 with the Sheets connector and
+    # passes --techdebt-registry=$RUN/techdebt-{team}.json. Counted: rows whose Target Quarter is
+    # the run quarter (e.g. 2026Q4) and whose PIC names the engineer; WON'T FIX excluded.
+    techdebt_registry:
+      spreadsheet_id: 1vJUw7aOh6CZggOSu_oZqIU3voGPRJ4qn3tDsVxKCj40   # Mekari Flex Engineering Initiatives
+      range: "'Flex Engineering Initiatives'!A1:K1000"
     jira:
       jql:
         # Production bugs = Jira filter 27929 "CFS Mekari Flex TBB" (project CBUG, team CFS - Mekari Flex).
